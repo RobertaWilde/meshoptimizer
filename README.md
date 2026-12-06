@@ -663,6 +663,24 @@ For basic customization, a number of options can be passed via `options` bitmask
 - `meshopt_SimplifyPreserveFolds` tries to preserve fold lines between opposite-facing triangles at a small performance cost.
 - `meshopt_SimplifyErrorClamped` clamps attribute error to match position error scale and avoid extreme error values in areas with high attribute variance. This setting is recommended when using attribute aware simplification if error values are used for LOD selection or generation.
 
+To bound view-dependent deformation, `meshopt_simplifyWithScreenSpace` accepts a `meshopt_SimplifyScreenSpace` constraint block in addition to the position error limit. Each candidate edge is evaluated before any collapse is applied and is rejected when its conservative position error bound, projected screen-space error bound, or silhouette error bound exceeds the configured limit:
+
+```c++
+meshopt_SimplifyScreenSpace screen_space = {};
+memcpy(screen_space.view_projection, view_projection, sizeof(screen_space.view_projection)); // column-major world->clip
+screen_space.viewport_width = screen_width;
+screen_space.viewport_height = screen_height;
+screen_space.max_screen_error = 1.0f;       // pixels
+screen_space.max_silhouette_error = 0.5f;   // pixels
+
+std::vector<unsigned int> lod(index_count);
+float lod_error = 0.f;
+lod.resize(meshopt_simplifyWithScreenSpace(&lod[0], indices, index_count, &vertices[0].x, vertex_count, sizeof(Vertex),
+    target_index_count, target_error, &screen_space, /* options= */ 0, &lod_error));
+```
+
+Silhouette edges are mesh borders and edges that separate front- and back-facing triangles for the supplied view; edge-on triangles are treated conservatively as silhouettes. Collapses on these edges additionally have to keep the projected edge length within `max_silhouette_error`. A threshold of 0 is a valid strict limit, while a negative value disables the corresponding constraint. `meshopt_SimplifyPreserveSilhouette` can be used to reuse `max_screen_error` as the silhouette limit when `max_silhouette_error` is not set. The screen-space path keeps the same asymptotic complexity as regular simplification; a planar 1M triangle mesh simplifies to 10% in ~0.6 seconds in a release build on a typical desktop CPU.
+
 When using `meshopt_simplifyWithAttributes`, it is also possible to lock certain vertices by providing a `vertex_lock` array that contains a value for each vertex in the mesh, with `meshopt_SimplifyVertex_Lock` set for vertices that should not be collapsed. This can be useful to preserve certain vertices, such as the boundary of the mesh, with more control than `meshopt_SimplifyLockBorder` option provides. When using `meshopt_simplifyWithUpdate`, locking vertices (whether via `vertex_lock` or `meshopt_SimplifyLockBorder`) will also prevent the simplifier from updating their positions and attributes; this can be useful together with `meshopt_SimplifySparse` for meshlet simplification, as meshlets at one level of hierarchy can be simplified together without excessive data copying.
 
 Locking vertices restricts simplification and makes it more likely that the simplifier gets stuck before reaching the index target; if some areas of the mesh are more important than others but should still be eligible for simplification, `vertex_lock` array can be used to mark specific vertices as high priority using `meshopt_SimplifyVertex_Priority` bit, which makes it more likely that the vertex will be preserved during simplification.

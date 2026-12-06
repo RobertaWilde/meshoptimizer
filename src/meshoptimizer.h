@@ -483,6 +483,8 @@ enum
 	meshopt_SimplifyPreserveFolds = 1 << 7,
 	/* Experimental: Clamp attribute error to match position error scale and avoid extreme error values in areas with high attribute variance. */
 	meshopt_SimplifyErrorClamped = 1 << 8,
+	/* Experimental: In screen-space simplification, apply the silhouette error limit to contour edges even when no separate silhouette limit is set. */
+	meshopt_SimplifyPreserveSilhouette = 1 << 9,
 };
 
 /**
@@ -496,6 +498,31 @@ enum
 	meshopt_SimplifyVertex_Protect = 1 << 1,
 	/* Increase priority for this vertex, making it more likely that it's preserved during simplification. */
 	meshopt_SimplifyVertex_Priority = 1 << 2,
+};
+
+/**
+ * Screen-space simplification constraints
+ * Used by meshopt_simplifyWithScreenSpace to bound projected and silhouette error in addition to position error.
+ *
+ * view_projection is a column-major 4x4 world->clip transform (clip = view_projection * vec4(position, 1)).
+ * When view_projection is all zeros, pixels_per_unit is used as a simple orthographic projection.
+ * view_direction is an optional unit-length world-space view direction (from camera into the scene); it is only used
+ * when view_projection is unavailable and silhouette detection needs a view direction.
+ *
+ * max_screen_error and max_silhouette_error are pixel thresholds; a negative value disables that constraint.
+ * Silhouette edges include mesh borders and edges between front- and back-facing triangles for the supplied view;
+ * collapsing them additionally checks that their projected edge length stays within max_silhouette_error.
+ * The default value of 0 is a valid strict threshold; use -1 to disable a constraint.
+ */
+struct meshopt_SimplifyScreenSpace
+{
+	float view_projection[16];
+	float view_direction[3];
+	float viewport_width;
+	float viewport_height;
+	float pixels_per_unit;
+	float max_screen_error;
+	float max_silhouette_error;
 };
 
 /**
@@ -539,6 +566,27 @@ MESHOPTIMIZER_API size_t meshopt_simplify(unsigned int* destination, const unsig
  * result_error can be NULL; when it's not NULL, it will contain the resulting (relative/absolute) error after simplification
  */
 MESHOPTIMIZER_API size_t meshopt_simplifyWithAttributes(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, const float* vertex_attributes, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options, float* result_error);
+
+/**
+ * Mesh simplifier with screen-space and silhouette error bounds
+ * Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
+ * Similar to meshopt_simplify, but each edge collapse is rejected before it is applied when its error upper bound
+ * exceeds the position error limit, the projected screen-space error limit or the silhouette error limit.
+ * Returns the number of indices after simplification, with destination containing new index data.
+ *
+ * The resulting index buffer references vertices from the original vertex buffer.
+ * The screen_space constraints can be NULL, in which case this behaves like meshopt_simplify.
+ * See meshopt_SimplifyScreenSpace for the meaning of the constraint fields.
+ * target_error has the same meaning as in meshopt_simplify and is combined with the screen-space constraints.
+ * options must be a bitmask composed of meshopt_SimplifyX options; 0 is a safe default
+ * result_error can be NULL; when it's not NULL, it will contain the resulting (relative/absolute) position error after simplification
+ */
+MESHOPTIMIZER_API size_t meshopt_simplifyWithScreenSpace(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const struct meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* result_error);
+
+/**
+ * Alias for meshopt_simplifyWithScreenSpace, emphasizing the screen-space error limit.
+ */
+MESHOPTIMIZER_API size_t meshopt_simplifyWithScreenSpaceError(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const struct meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* result_error);
 
 /**
  * Mesh simplifier with position/attribute update
@@ -1140,6 +1188,10 @@ inline size_t meshopt_simplify(T* destination, const T* indices, size_t index_co
 template <typename T>
 inline size_t meshopt_simplifyWithAttributes(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, const float* vertex_attributes, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options = 0, float* result_error = NULL);
 template <typename T>
+inline size_t meshopt_simplifyWithScreenSpace(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options = 0, float* result_error = NULL);
+template <typename T>
+inline size_t meshopt_simplifyWithScreenSpaceError(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options = 0, float* result_error = NULL);
+template <typename T>
 inline size_t meshopt_simplifyWithUpdate(T* indices, size_t index_count, float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, float* vertex_attributes, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options = 0, float* result_error = NULL);
 template <typename T>
 inline size_t meshopt_simplifySloppy(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, float* result_error = NULL);
@@ -1544,6 +1596,21 @@ inline size_t meshopt_simplifyWithAttributes(T* destination, const T* indices, s
 	meshopt_IndexAdapter<T> out(destination, NULL, index_count);
 
 	return meshopt_simplifyWithAttributes(out.data, in.data, index_count, vertex_positions, vertex_count, vertex_positions_stride, vertex_attributes, vertex_attributes_stride, attribute_weights, attribute_count, vertex_lock, target_index_count, target_error, options, result_error);
+}
+
+template <typename T>
+inline size_t meshopt_simplifyWithScreenSpace(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* result_error)
+{
+	meshopt_IndexAdapter<T> in(NULL, indices, index_count);
+	meshopt_IndexAdapter<T> out(destination, NULL, index_count);
+
+	return meshopt_simplifyWithScreenSpace(out.data, in.data, index_count, vertex_positions, vertex_count, vertex_positions_stride, target_index_count, target_error, screen_space, options, result_error);
+}
+
+template <typename T>
+inline size_t meshopt_simplifyWithScreenSpaceError(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* result_error)
+{
+	return meshopt_simplifyWithScreenSpace(destination, indices, index_count, vertex_positions, vertex_count, vertex_positions_stride, target_index_count, target_error, screen_space, options, result_error);
 }
 
 template <typename T>

@@ -1,6 +1,7 @@
 #include "../src/meshoptimizer.h"
 
 #include <assert.h>
+#include <cfloat>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2714,6 +2715,120 @@ static void simplifyFolds()
 	assert(memcmp(result, expected, sizeof(expected)) == 0);
 }
 
+static meshopt_SimplifyScreenSpace simplifyScreenSpaceOrtho(float screen_error, float silhouette_error)
+{
+	meshopt_SimplifyScreenSpace result = {};
+
+	// orthographic projection into a 400x400 viewport; z is projected away to make edge-on geometry degenerate
+	result.view_projection[0] = 0.5f;
+	result.view_projection[5] = 0.5f;
+	result.view_projection[10] = 1.f;
+	result.view_projection[15] = 1.f;
+	result.viewport_width = 400.f;
+	result.viewport_height = 400.f;
+	result.max_screen_error = screen_error;
+	result.max_silhouette_error = silhouette_error;
+
+	return result;
+}
+
+static void simplifyScreenSpaceSilhouette()
+{
+	// two triangles share edge 0-1 and fold in opposite directions; for this view the shared edge is a silhouette
+	const float vb[] = {
+	    0, 0, 0,
+	    2, 0, 0,
+	    1, 1, 1,
+	    1, 1, -1 //
+	};
+
+	const unsigned int ib[] = {
+	    0, 1, 2,
+	    0, 1, 3 //
+	};
+
+	unsigned int result[6];
+	float error = 0.f;
+
+	// without constraints the two triangles collapse away completely
+	assert(meshopt_simplify(result, ib, 6, vb, 4, 12, 0, FLT_MAX, 0, &error) == 0);
+
+	// a zero silhouette budget rejects the collapse even though the screen-space error budget is generous
+	meshopt_SimplifyScreenSpace screen_space = simplifyScreenSpaceOrtho(1000.f, 0.f);
+	assert(meshopt_simplifyWithScreenSpace(result, ib, 6, vb, 4, 12, 0, FLT_MAX, &screen_space, 0, &error) == 6);
+
+	// allowing enough silhouette movement permits the same collapse as the unconstrained path
+	screen_space.max_silhouette_error = 1000.f;
+	assert(meshopt_simplifyWithScreenSpace(result, ib, 6, vb, 4, 12, 0, FLT_MAX, &screen_space, 0, &error) == 0);
+}
+
+static void simplifyScreenSpaceBorder()
+{
+	// 3x3 planar grid; border edges are contours regardless of the view
+	const float vb[] = {
+	    0, 0, 0, 1, 0, 0, 2, 0, 0,
+	    0, 1, 0, 1, 1, 0, 2, 1, 0,
+	    0, 2, 0, 1, 2, 0, 2, 2, 0 //
+	};
+
+	const unsigned int ib[] = {
+	    0, 1, 4, 0, 4, 3,
+	    1, 2, 5, 1, 5, 4,
+	    3, 4, 7, 3, 7, 6,
+	    4, 5, 8, 4, 8, 7 //
+	};
+
+	unsigned int result[24];
+	float error = 0.f;
+
+	meshopt_SimplifyScreenSpace screen_space = simplifyScreenSpaceOrtho(100.f, 0.f);
+	unsigned int strict_count = unsigned(meshopt_simplifyWithScreenSpace(result, ib, 24, vb, 9, 12, 0, FLT_MAX, &screen_space, 0, &error));
+	assert(strict_count == 18);
+
+	screen_space.max_silhouette_error = -1.f;
+	unsigned int loose_count = unsigned(meshopt_simplifyWithScreenSpace(result, ib, 24, vb, 9, 12, 0, FLT_MAX, &screen_space, 0, &error));
+	assert(loose_count < strict_count);
+}
+
+static void simplifyScreenSpaceLimits()
+{
+	// fully planar grid: zero screen-space budget must not reject geometrically exact collapses
+	const float vb[] = {
+	    0, 0, 0, 1, 0, 0, 2, 0, 0,
+	    0, 1, 0, 1, 1, 0, 2, 1, 0,
+	    0, 2, 0, 1, 2, 0, 2, 2, 0 //
+	};
+
+	const unsigned int ib[] = {
+	    0, 1, 4, 0, 4, 3,
+	    1, 2, 5, 1, 5, 4,
+	    3, 4, 7, 3, 7, 6,
+	    4, 5, 8, 4, 8, 7 //
+	};
+
+	unsigned int result[24];
+	float error = 0.f;
+
+	meshopt_SimplifyScreenSpace screen_space = simplifyScreenSpaceOrtho(0.f, -1.f);
+	assert(meshopt_simplifyWithScreenSpace(result, ib, 24, vb, 9, 12, 0, 0.f, &screen_space, 0, &error) == 18);
+	assert(error == 0.f);
+
+	// error exactly at the limit is allowed; one ULP below must stop earlier
+	screen_space.max_screen_error = 1000.f;
+	unsigned int aggressive[] = {0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7};
+	float limit = 0.f;
+	assert(meshopt_simplifyWithScreenSpace(result, aggressive, 24, vb, 9, 12, 0, FLT_MAX, &screen_space, 0, &limit) == 0);
+
+	unsigned int exact[] = {0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7};
+	assert(meshopt_simplifyWithScreenSpace(result, exact, 24, vb, 9, 12, 0, limit, &screen_space, 0, &error) == 0);
+	assert(error == limit);
+
+	unsigned int below[] = {0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7};
+	float below_limit = nextafterf(limit, 0.f);
+	assert(meshopt_simplifyWithScreenSpace(result, below, 24, vb, 9, 12, 0, below_limit, &screen_space, 0, &error) > 0);
+	assert(error < limit);
+}
+
 static void filterTriangles()
 {
 	// v0/v3 match fully; v0/v4 match on prefix only
@@ -3704,6 +3819,9 @@ void runTests()
 	simplifyUpdateLocked(0);
 	simplifyUpdateLocked(meshopt_SimplifySparse);
 	simplifyFolds();
+	simplifyScreenSpaceSilhouette();
+	simplifyScreenSpaceBorder();
+	simplifyScreenSpaceLimits();
 
 	filterTriangles();
 	adjacency();

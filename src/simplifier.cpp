@@ -676,15 +676,27 @@ struct Reservoir
 
 struct Collapse
 {
+	// edge being collapsed; v0 is moved onto v1
 	unsigned int v0;
 	unsigned int v1;
 
 	union
 	{
 		unsigned int bidi;
-		float error;
-		unsigned int errorui;
+		float cost;
+		unsigned int costui;
 	};
+
+	// conservative linear position error bound (quadric cost is quadratic)
+	float error_bound;
+	// projected screen-space error bound in pixels (only used with meshopt_SimplifyScreenSpace)
+	float screen_error;
+	// projected silhouette error bound in pixels; 0 for non-silhouette edges
+	float silhouette_error;
+
+	// collapse table columns used to decide whether this edge may be collapsed
+	unsigned int allowed;
+	unsigned int silhouette;
 };
 
 static float normalize(Vector3& v)
@@ -1332,6 +1344,223 @@ static unsigned int getComplexTarget(unsigned int v, unsigned int target, const 
 		return target;
 }
 
+struct ScreenBounds
+{
+	const float* position; // 2 floats per vertex: projected x/y
+	const float* scale;    // pixels per unit of normalized position error
+	const unsigned char* valid;
+	float max_screen_error;
+	float max_silhouette_error;
+	unsigned int silhouette_enabled;
+};
+
+static bool projectPoint(const float* view_projection, float viewport_width, float viewport_height, const Vector3& p, float& px, float& py, float& scale)
+{
+	float cx = view_projection[0] * p.x + view_projection[4] * p.y + view_projection[8] * p.z + view_projection[12];
+	float cy = view_projection[1] * p.x + view_projection[5] * p.y + view_projection[9] * p.z + view_projection[13];
+	float cw = view_projection[3] * p.x + view_projection[7] * p.y + view_projection[11] * p.z + view_projection[15];
+
+	if (!(cw > 0.f) || !(cw < FLT_MAX))
+		return false;
+
+	float iw = 1.f / cw;
+	px = (cx * iw * 0.5f + 0.5f) * viewport_width;
+	py = (cy * iw * 0.5f + 0.5f) * viewport_height;
+
+	// Frobenius norm of the screen-space Jacobian, as a conservative pixel scale for an isotropic object-space error
+	float ww = cw * cw;
+	float dx = 0.f, dy = 0.f;
+
+	for (int k = 0; k < 3; ++k)
+	{
+		float jx = (view_projection[k * 4 + 0] * cw - cx * view_projection[k * 4 + 3]) / ww;
+		float jy = (view_projection[k * 4 + 1] * cw - cy * view_projection[k * 4 + 3]) / ww;
+
+		dx += jx * jx;
+		dy += jy * jy;
+	}
+
+	float viewport_max = viewport_width > viewport_height ? viewport_width : viewport_height;
+	scale = viewport_max * 0.5f * sqrtf(dx + dy);
+
+	return px == px && py == py && scale == scale && scale < FLT_MAX;
+}
+
+static void prepareScreenBounds(ScreenBounds& bounds, float* screen_position, float* screen_scale, unsigned char* screen_valid, const meshopt_SimplifyScreenSpace* screen_space, const Vector3* vertex_positions, size_t vertex_count, float vertex_scale, const float* vertex_offset, unsigned int options)
+{
+	bounds.max_screen_error = screen_space->max_screen_error;
+	bounds.max_silhouette_error = screen_space->max_silhouette_error;
+	bounds.silhouette_enabled = (screen_space->max_silhouette_error >= 0.f) || ((options & meshopt_SimplifyPreserveSilhouette) && screen_space->max_screen_error >= 0.f);
+
+	if (screen_space->max_silhouette_error < 0.f && bounds.silhouette_enabled)
+		bounds.max_silhouette_error = screen_space->max_screen_error;
+
+	bool has_projection = false;
+	for (int i = 0; i < 16; ++i)
+		has_projection |= screen_space->view_projection[i] != 0.f;
+
+	if (has_projection)
+	{
+		for (size_t i = 0; i < vertex_count; ++i)
+		{
+			const Vector3& p = vertex_positions[i];
+			Vector3 w = {p.x * vertex_scale + vertex_offset[0], p.y * vertex_scale + vertex_offset[1], p.z * vertex_scale + vertex_offset[2]};
+
+			float px, py, scale;
+			screen_valid[i] = projectPoint(screen_space->view_projection, screen_space->viewport_width, screen_space->viewport_height, w, px, py, scale);
+			screen_position[i * 2 + 0] = px;
+			screen_position[i * 2 + 1] = py;
+			screen_scale[i] = screen_valid[i] ? scale * vertex_scale : FLT_MAX;
+		}
+	}
+	else if (screen_space->pixels_per_unit > 0.f)
+	{
+		// simple orthographic fallback: project onto the plane perpendicular to view_direction
+		Vector3 vd = {screen_space->view_direction[0], screen_space->view_direction[1], screen_space->view_direction[2]};
+		float vl = sqrtf(vd.x * vd.x + vd.y * vd.y + vd.z * vd.z);
+
+		if (vl > 0.f)
+		{
+			vd.x /= vl;
+			vd.y /= vl;
+			vd.z /= vl;
+		}
+		else
+		{
+			vd.x = 0.f;
+			vd.y = 0.f;
+			vd.z = 1.f;
+		}
+
+		Vector3 right = {vd.y, -vd.x, 0.f};
+		float rl = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
+		if (rl == 0.f)
+		{
+			right.x = 1.f;
+			right.y = 0.f;
+			right.z = 0.f;
+		}
+		else
+		{
+			right.x /= rl;
+			right.y /= rl;
+			right.z /= rl;
+		}
+
+		Vector3 up = {right.y * vd.z - right.z * vd.y, right.z * vd.x - right.x * vd.z, right.x * vd.y - right.y * vd.x};
+
+		for (size_t i = 0; i < vertex_count; ++i)
+		{
+			const Vector3& p = vertex_positions[i];
+			Vector3 w = {p.x * vertex_scale + vertex_offset[0], p.y * vertex_scale + vertex_offset[1], p.z * vertex_scale + vertex_offset[2]};
+
+			screen_valid[i] = 1;
+			screen_position[i * 2 + 0] = (w.x * right.x + w.y * right.y + w.z * right.z) * screen_space->pixels_per_unit;
+			screen_position[i * 2 + 1] = (w.x * up.x + w.y * up.y + w.z * up.z) * screen_space->pixels_per_unit;
+			screen_scale[i] = screen_space->pixels_per_unit * vertex_scale;
+		}
+	}
+	else
+	{
+		for (size_t i = 0; i < vertex_count; ++i)
+		{
+			screen_valid[i] = 0;
+			screen_position[i * 2 + 0] = 0.f;
+			screen_position[i * 2 + 1] = 0.f;
+			screen_scale[i] = FLT_MAX;
+		}
+	}
+
+	bounds.position = screen_position;
+	bounds.scale = screen_scale;
+	bounds.valid = screen_valid;
+}
+
+static int triangleScreenSign(const ScreenBounds& bounds, unsigned int a, unsigned int b, unsigned int c)
+{
+	if (!bounds.valid[a] || !bounds.valid[b] || !bounds.valid[c])
+		return -1;
+
+	const float* pa = bounds.position + a * 2;
+	const float* pb = bounds.position + b * 2;
+	const float* pc = bounds.position + c * 2;
+
+	float area = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+	if (fabsf(area) <= 1e-6f)
+		return -1; // edge-on triangle; conservatively treat as a contour
+
+	return area > 0.f ? 1 : 0;
+}
+
+static bool isSilhouetteEdge(const EdgeAdjacency& adjacency, const ScreenBounds& bounds, unsigned int a, unsigned int b, float& silhouette_error)
+{
+	silhouette_error = 0.f;
+
+	if (!bounds.valid[a] || !bounds.valid[b])
+	{
+		silhouette_error = FLT_MAX;
+		return true;
+	}
+
+	const float* pa = bounds.position + a * 2;
+	const float* pb = bounds.position + b * 2;
+
+	float dx = pb[0] - pa[0];
+	float dy = pb[1] - pa[1];
+	silhouette_error = sqrtf(dx * dx + dy * dy);
+
+	// border and non-manifold edges are contours regardless of view
+	size_t faces = 0;
+	int first_sign = -1;
+
+	unsigned int count = adjacency.offsets[a + 1] - adjacency.offsets[a];
+	const EdgeAdjacency::Edge* edges = adjacency.data + adjacency.offsets[a];
+
+	for (size_t i = 0; i < count; ++i)
+	{
+		// at vertex a, an incident triangle contains edge a-b when either half-edge next or prev points to b
+		if (edges[i].next != b && edges[i].prev != b)
+			continue;
+
+		faces++;
+
+		if (faces <= 2)
+		{
+			int sign = triangleScreenSign(bounds, a, edges[i].next, edges[i].prev);
+			if (sign < 0)
+				return true;
+
+			if (first_sign < 0)
+				first_sign = sign;
+			else if (sign != first_sign)
+				return true;
+		}
+	}
+
+	return faces != 2;
+}
+
+static bool collapseBoundsValid(const Collapse& c, float error_limit, float error_limit_linear, const ScreenBounds* screen_bounds)
+{
+	// the collapse table stores all four decisions: edge, cost, error bound and whether the collapse is allowed
+	if (c.cost > error_limit)
+		return false;
+
+	if (c.error_bound > error_limit_linear)
+		return false;
+
+	if (screen_bounds)
+	{
+		if (screen_bounds->max_screen_error >= 0.f && c.screen_error > screen_bounds->max_screen_error)
+			return false;
+
+		if (screen_bounds->silhouette_enabled && c.silhouette_error > screen_bounds->max_silhouette_error)
+			return false;
+	}
+
+	return true;
+}
+
 static size_t boundEdgeCollapses(const EdgeAdjacency& adjacency, size_t vertex_count, size_t index_count, unsigned char* vertex_kind)
 {
 	size_t dual_count = 0;
@@ -1414,7 +1643,7 @@ static size_t pickEdgeCollapses(Collapse* collapses, size_t collapse_capacity, c
 	return collapse_count;
 }
 
-static void rankEdgeCollapses(Collapse* collapses, size_t collapse_count, const Vector3* vertex_positions, const float* vertex_attributes, const Quadric* vertex_quadrics, const Quadric* attribute_quadrics, const QuadricGrad* attribute_gradients, size_t attribute_count, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, bool clamped)
+static void rankEdgeCollapses(Collapse* collapses, size_t collapse_count, const Vector3* vertex_positions, const float* vertex_attributes, const Quadric* vertex_quadrics, const Quadric* attribute_quadrics, const QuadricGrad* attribute_gradients, size_t attribute_count, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const EdgeAdjacency& adjacency, const ScreenBounds* screen_bounds, float error_limit, float error_limit_linear, bool clamped)
 {
 	for (size_t i = 0; i < collapse_count; ++i)
 	{
@@ -1474,7 +1703,34 @@ static void rankEdgeCollapses(Collapse* collapses, size_t collapse_count, const 
 
 		c.v0 = rev ? i1 : i0;
 		c.v1 = rev ? i0 : i1;
-		c.error = ej < ei ? ej : ei;
+		c.cost = ej < ei ? ej : ei;
+
+		// fill the collapse table: edge, cost, conservative error bound and per-edge screen constraints
+		c.error_bound = sqrtf(c.cost);
+		c.screen_error = 0.f;
+		c.silhouette_error = 0.f;
+		c.silhouette = 0;
+
+		if (screen_bounds)
+		{
+			unsigned int r0 = remap[c.v0];
+			unsigned int r1 = remap[c.v1];
+			float scale = screen_bounds->scale[r0] > screen_bounds->scale[r1] ? screen_bounds->scale[r0] : screen_bounds->scale[r1];
+
+			c.screen_error = (screen_bounds->valid[r0] && screen_bounds->valid[r1] && scale < FLT_MAX) ? c.error_bound * scale : FLT_MAX;
+
+			if (screen_bounds->silhouette_enabled)
+			{
+				float edge_error;
+				c.silhouette = isSilhouetteEdge(adjacency, *screen_bounds, r0, r1, edge_error) ? 1 : 0;
+				c.silhouette_error = c.silhouette ? edge_error : 0.f;
+
+				if (c.silhouette && c.silhouette_error < c.screen_error)
+					c.silhouette_error = c.screen_error;
+			}
+		}
+
+		c.allowed = collapseBoundsValid(c, error_limit, error_limit_linear, screen_bounds) ? 1 : 0;
 	}
 }
 
@@ -1493,7 +1749,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
 	for (size_t i = 0; i < collapse_count; ++i)
 	{
 		// skip sign bit since error is non-negative
-		unsigned int error = collapses[i].errorui;
+		unsigned int error = collapses[i].costui;
 		unsigned int key = (error << 1) >> (32 - sort_bits);
 		key = key < sort_bins ? key : sort_bins - 1;
 
@@ -1516,7 +1772,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
 	for (size_t i = 0; i < collapse_count; ++i)
 	{
 		// skip sign bit since error is non-negative
-		unsigned int error = collapses[i].errorui;
+		unsigned int error = collapses[i].costui;
 		unsigned int key = (error << 1) >> (32 - sort_bits);
 		key = key < sort_bins ? key : sort_bins - 1;
 
@@ -1524,7 +1780,7 @@ static void sortEdgeCollapses(unsigned int* sort_order, const Collapse* collapse
 	}
 }
 
-static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float& result_error)
+static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* collapse_locked, const Collapse* collapses, size_t collapse_count, const unsigned int* collapse_order, const unsigned int* remap, const unsigned int* wedge, const unsigned char* vertex_kind, const unsigned int* loop, const unsigned int* loopback, const Vector3* vertex_positions, const EdgeAdjacency& adjacency, size_t triangle_collapse_goal, float error_limit, float error_limit_linear, const ScreenBounds* screen_bounds, float& result_error)
 {
 	size_t edge_collapses = 0;
 	size_t triangle_collapses = 0;
@@ -1534,7 +1790,7 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* 
 	size_t edge_collapse_goal = triangle_collapse_goal / 2;
 
 #if TRACE
-	size_t stats[7] = {};
+	size_t stats[8] = {};
 #endif
 
 	for (size_t i = 0; i < collapse_count; ++i)
@@ -1543,7 +1799,7 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* 
 
 		TRACESTATS(0);
 
-		if (c.error > error_limit)
+		if (c.cost > error_limit)
 		{
 			TRACESTATS(4);
 			break;
@@ -1557,14 +1813,22 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* 
 
 		// we limit the error in each pass based on the error of optimal last collapse; since many collapses will be locked
 		// as they will share vertices with other successful collapses, we need to increase the acceptable error by some factor
-		float error_goal = edge_collapse_goal < collapse_count ? 1.5f * collapses[collapse_order[edge_collapse_goal]].error : FLT_MAX;
+		float error_goal = edge_collapse_goal < collapse_count ? 1.5f * collapses[collapse_order[edge_collapse_goal]].cost : FLT_MAX;
 
 		// on average, each collapse is expected to lock 6 other collapses; to avoid degenerate passes on meshes with odd
 		// topology, we only abort if we got over 1/6 collapses accordingly.
-		if (c.error > error_goal && c.error > result_error && triangle_collapses > triangle_collapse_goal / 6)
+		if (c.cost > error_goal && c.cost > result_error && triangle_collapses > triangle_collapse_goal / 6)
 		{
 			TRACESTATS(6);
 			break;
+		}
+
+		// re-evaluate the collapse table row immediately before applying the collapse; bounds may reject an edge
+		// even when its cost is low enough to be scheduled by the sorted order.
+		if (!c.allowed || !collapseBoundsValid(c, error_limit, error_limit_linear, screen_bounds))
+		{
+			TRACESTATS(7);
+			continue;
 		}
 
 		unsigned int i0 = c.v0;
@@ -1640,16 +1904,17 @@ static size_t performEdgeCollapses(unsigned int* collapse_remap, unsigned char* 
 		triangle_collapses += (kind == Kind_Border) ? 1 : 2;
 		edge_collapses++;
 
-		result_error = result_error < c.error ? c.error : result_error;
+		result_error = result_error < c.cost ? c.cost : result_error;
 	}
 
 #if TRACE
-	float error_goal_last = edge_collapse_goal < collapse_count ? 1.5f * collapses[collapse_order[edge_collapse_goal]].error : FLT_MAX;
+	float error_goal_last = edge_collapse_goal < collapse_count ? 1.5f * collapses[collapse_order[edge_collapse_goal]].cost : FLT_MAX;
 	float error_goal_limit = error_goal_last < error_limit ? error_goal_last : error_limit;
 
-	printf("removed %d triangles, error %e (goal %e); evaluated %d/%d collapses (done %d, skipped %d, invalid %d); %s\n",
+	printf("removed %d triangles, error %e (goal %e); evaluated %d/%d collapses (done %d, skipped %d, invalid %d, bounds %d); %s\n",
 	    int(triangle_collapses), sqrtf(result_error), sqrtf(error_goal_limit),
 	    int(stats[0]), int(collapse_count), int(edge_collapses), int(stats[1]), int(stats[2]),
+	    int(stats[7]),
 	    stats[4] ? "error limit" : (stats[5] ? "count limit" : (stats[6] ? "error goal" : "out of collapses")));
 #endif
 
@@ -2337,7 +2602,7 @@ enum
 	meshopt_SimplifyInternalDebug = 1 << 30
 };
 
-size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, const float* vertex_attributes_data, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options, float* out_result_error)
+size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, const float* vertex_attributes_data, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, const meshopt_SimplifyScreenSpace* screen_space, size_t target_index_count, float target_error, unsigned int options, float* out_result_error)
 {
 	using namespace meshopt;
 
@@ -2416,6 +2681,21 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
 		rescaleAttributes(vertex_attributes, vertex_attributes_data, vertex_count, vertex_attributes_stride, attribute_weights, attribute_count, attribute_remap, sparse_remap);
 	}
 
+	ScreenBounds screen_bounds_storage = {};
+	const ScreenBounds* screen_bounds = NULL;
+
+	bool screen_constraint = screen_space && (screen_space->max_screen_error >= 0.f || screen_space->max_silhouette_error >= 0.f || ((options & meshopt_SimplifyPreserveSilhouette) && screen_space->max_screen_error >= 0.f));
+
+	if (screen_constraint)
+	{
+		float* screen_position = allocator.allocate<float>(vertex_count * 2);
+		float* screen_scale = allocator.allocate<float>(vertex_count);
+		unsigned char* screen_valid = allocator.allocate<unsigned char>(vertex_count);
+
+		prepareScreenBounds(screen_bounds_storage, screen_position, screen_scale, screen_valid, screen_space, vertex_positions, vertex_count, vertex_scale, vertex_offset, options);
+		screen_bounds = &screen_bounds_storage;
+	}
+
 	Quadric* vertex_quadrics = allocator.allocate<Quadric>(vertex_count);
 	memset(vertex_quadrics, 0, vertex_count * sizeof(Quadric));
 
@@ -2488,6 +2768,7 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
 	// target_error input is linear; we need to adjust it to match quadricError units
 	float error_scale = (options & meshopt_SimplifyErrorAbsolute) ? vertex_scale : 1.f;
 	float error_limit = (target_error * target_error) / (error_scale * error_scale);
+	float error_limit_linear = sqrtf(error_limit);
 
 	while (result_count > target_index_count)
 	{
@@ -2505,7 +2786,7 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
 		printf("pass %d: ", int(pass_count++));
 #endif
 
-		rankEdgeCollapses(edge_collapses, edge_collapse_count, vertex_positions, vertex_attributes, vertex_quadrics, attribute_quadrics, attribute_gradients, attribute_count, remap, wedge, vertex_kind, loop, loopback, (options & meshopt_SimplifyErrorClamped) != 0);
+		rankEdgeCollapses(edge_collapses, edge_collapse_count, vertex_positions, vertex_attributes, vertex_quadrics, attribute_quadrics, attribute_gradients, attribute_count, remap, wedge, vertex_kind, loop, loopback, adjacency, screen_bounds, error_limit, error_limit_linear, (options & meshopt_SimplifyErrorClamped) != 0);
 
 		sortEdgeCollapses(collapse_order, edge_collapses, edge_collapse_count);
 
@@ -2516,7 +2797,7 @@ size_t meshopt_simplifyEdge(unsigned int* destination, const unsigned int* indic
 
 		memset(collapse_locked, 0, vertex_count);
 
-		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, result_error);
+		size_t collapses = performEdgeCollapses(collapse_remap, collapse_locked, edge_collapses, edge_collapse_count, collapse_order, remap, wedge, vertex_kind, loop, loopback, vertex_positions, adjacency, triangle_collapse_goal, error_limit, error_limit_linear, screen_bounds, result_error);
 
 		// no edges can be collapsed any more due to hitting the error limit or triangle collapse limit
 		if (collapses == 0)
@@ -2628,19 +2909,31 @@ size_t meshopt_simplify(unsigned int* destination, const unsigned int* indices, 
 {
 	assert((options & meshopt_SimplifyInternalSolve) == 0); // use meshopt_simplifyWithUpdate instead
 
-	return meshopt_simplifyEdge(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, NULL, 0, NULL, 0, NULL, target_index_count, target_error, options, out_result_error);
+	return meshopt_simplifyEdge(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, NULL, 0, NULL, 0, NULL, NULL, target_index_count, target_error, options, out_result_error);
 }
 
 size_t meshopt_simplifyWithAttributes(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, const float* vertex_attributes_data, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options, float* out_result_error)
 {
 	assert((options & meshopt_SimplifyInternalSolve) == 0); // use meshopt_simplifyWithUpdate instead
 
-	return meshopt_simplifyEdge(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, vertex_attributes_data, vertex_attributes_stride, attribute_weights, attribute_count, vertex_lock, target_index_count, target_error, options, out_result_error);
+	return meshopt_simplifyEdge(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, vertex_attributes_data, vertex_attributes_stride, attribute_weights, attribute_count, vertex_lock, NULL, target_index_count, target_error, options, out_result_error);
 }
 
 size_t meshopt_simplifyWithUpdate(unsigned int* indices, size_t index_count, float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, float* vertex_attributes_data, size_t vertex_attributes_stride, const float* attribute_weights, size_t attribute_count, const unsigned char* vertex_lock, size_t target_index_count, float target_error, unsigned int options, float* out_result_error)
 {
-	return meshopt_simplifyEdge(indices, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, vertex_attributes_data, vertex_attributes_stride, attribute_weights, attribute_count, vertex_lock, target_index_count, target_error, options | meshopt_SimplifyInternalSolve, out_result_error);
+	return meshopt_simplifyEdge(indices, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, vertex_attributes_data, vertex_attributes_stride, attribute_weights, attribute_count, vertex_lock, NULL, target_index_count, target_error, options | meshopt_SimplifyInternalSolve, out_result_error);
+}
+
+size_t meshopt_simplifyWithScreenSpace(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* out_result_error)
+{
+	assert((options & meshopt_SimplifyInternalSolve) == 0); // screen-space constraints are not supported with meshopt_simplifyWithUpdate
+
+	return meshopt_simplifyEdge(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, NULL, 0, NULL, 0, NULL, screen_space, target_index_count, target_error, options, out_result_error);
+}
+
+size_t meshopt_simplifyWithScreenSpaceError(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, size_t target_index_count, float target_error, const meshopt_SimplifyScreenSpace* screen_space, unsigned int options, float* out_result_error)
+{
+	return meshopt_simplifyWithScreenSpace(destination, indices, index_count, vertex_positions_data, vertex_count, vertex_positions_stride, target_index_count, target_error, screen_space, options, out_result_error);
 }
 
 size_t meshopt_simplifySloppy(unsigned int* destination, const unsigned int* indices, size_t index_count, const float* vertex_positions_data, size_t vertex_count, size_t vertex_positions_stride, const unsigned char* vertex_lock, size_t target_index_count, float target_error, float* out_result_error)

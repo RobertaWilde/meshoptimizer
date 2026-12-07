@@ -628,6 +628,121 @@ MESHOPTIMIZER_API size_t meshopt_stripify(unsigned int* destination, const unsig
 MESHOPTIMIZER_API size_t meshopt_stripifyBound(size_t index_count);
 
 /**
+ * Strip restart strategy for meshopt_stripifyWithReport.
+ *
+ * The stripifier follows directed index-pair (edge) connectivity while extending a strip.
+ * When the next triangle does not share the required pair, a new strip is started and the
+ * strategy selects how the boundary is represented.
+ */
+enum meshopt_StripRestartMode
+{
+	/* Do not emit restart indices; connect every pair-connectivity break with degenerate fill indices. */
+	MESHOPT_STRIP_RESTART_NONE = 0,
+
+	/* Emit restart_index at every pair-connectivity break; restart_index must be a sentinel outside the vertex range. */
+	MESHOPT_STRIP_RESTART_INDEX = 1,
+
+	/* Use the native connectivity-driven strategy: restart_index is used as a marker when nonzero, otherwise degenerate fill is used. */
+	MESHOPT_STRIP_RESTART_CONNECTIVITY = 2
+};
+
+/**
+ * Kind of a recorded strip boundary.
+ */
+enum meshopt_StripRestartKind
+{
+	/* The boundary is closed with degenerate fill triangles. */
+	MESHOPT_STRIP_RESTART_KIND_DEGENERATE = 0,
+
+	/* The boundary contains an explicit primitive restart index. */
+	MESHOPT_STRIP_RESTART_KIND_INDEX = 1
+};
+
+/**
+ * Result of strip coverage validation.
+ */
+enum meshopt_StripValidationStatus
+{
+	MESHOPT_STRIP_VALIDATION_OK = 0,
+	MESHOPT_STRIP_VALIDATION_INVALID_ARGUMENT = 1,
+	MESHOPT_STRIP_VALIDATION_INDEX_OUT_OF_RANGE = 2,
+	MESHOPT_STRIP_VALIDATION_COVERAGE_MISMATCH = 3
+};
+
+/**
+ * One logical triangle strip produced by meshopt_stripifyWithReport.
+ * output_offset is the first index of the strip payload in destination; for degenerate stitching it excludes the two connector fill indices.
+ * output_count is the number of destination indices in the strip payload, including swap duplicates but excluding restart markers and connector fills.
+ * triangle_count is the number of source triangles assigned to this strip.
+ */
+struct meshopt_StripSegment
+{
+	size_t output_offset;
+	size_t output_count;
+	size_t triangle_count;
+};
+
+/**
+ * A strip boundary recorded from directed index-pair connectivity.
+ * output_offset is the restart marker position for index restarts, or the first connector fill index for degenerate restarts.
+ * previous_segment and next_segment are zero-based indices into meshopt_StripifyReport::segments.
+ * previous_pair is the last directed index pair of the preceding strip; next_pair is the first pair of the following strip.
+ */
+struct meshopt_StripRestartPoint
+{
+	size_t output_offset;
+	size_t previous_segment;
+	size_t next_segment;
+	unsigned int restart_index;
+	unsigned int kind;
+	unsigned int previous_pair[2];
+	unsigned int next_pair[2];
+};
+
+/**
+ * Structured stripification record.
+ *
+ * The caller owns all arrays. Set struct_size to sizeof(meshopt_StripifyReport) and zero-initialize the structure.
+ * Array capacities are counted in elements for segments and restart_points, in bytes for byte arrays.
+ * The arrays are optional; NULL pointers disable that part of the record while counts and coverage validation remain available.
+ *
+ * fill_triangle_flags has one byte per possible three-index strip window start in destination; set the byte at the window start
+ * to 1 for every degenerate fill triangle. A safe capacity is meshopt_stripifyBound(index_count).
+ * covered_triangles has one byte per source triangle, indexed by source triangle id (index / 3).
+ * After meshopt_stripifyWithReport returns, coverage_valid is 1 only when every source triangle was consumed and the generated
+ * strip reconstructs the same oriented triangle multiset. validation_status contains the detailed validator result.
+ */
+struct meshopt_StripifyReport
+{
+	size_t struct_size;
+	unsigned int restart_mode;
+	unsigned int restart_index;
+
+	size_t segment_count;
+	size_t segment_capacity;
+	struct meshopt_StripSegment* segments;
+
+	size_t restart_point_count;
+	size_t restart_point_capacity;
+	struct meshopt_StripRestartPoint* restart_points;
+
+	size_t degenerate_fill_count;
+	size_t fill_index_count;
+	unsigned char* fill_triangle_flags;
+	size_t fill_triangle_capacity;
+
+	unsigned char* covered_triangles;
+	size_t covered_triangle_capacity;
+	size_t triangle_count;
+	size_t covered_triangle_count;
+	size_t source_degenerate_count;
+
+	int coverage_valid;
+	int validation_status;
+	int report_complete;
+};
+
+/**
  * Mesh unstripifier
  * Converts a triangle strip to a triangle list
  * Returns the number of indices in the resulting list, with destination containing new index data
@@ -636,6 +751,21 @@ MESHOPTIMIZER_API size_t meshopt_stripifyBound(size_t index_count);
  */
 MESHOPTIMIZER_API size_t meshopt_unstripify(unsigned int* destination, const unsigned int* indices, size_t index_count, unsigned int restart_index);
 MESHOPTIMIZER_API size_t meshopt_unstripifyBound(size_t index_count);
+
+/**
+ * Stripifies a triangle list and records strips, restart points, degenerate fill markers and source triangle coverage.
+ * The output buffer has the same size requirements as meshopt_stripify; report may be NULL for the legacy unrecorded path.
+ * When report is non-NULL, coverage is validated after generation and report->coverage_valid is set accordingly.
+ * Returns the number of indices written to destination.
+ */
+MESHOPTIMIZER_API size_t meshopt_stripifyWithReport(unsigned int* destination, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int restart_index, unsigned int restart_mode, struct meshopt_StripifyReport* report);
+
+/**
+ * Validates that an existing triangle strip covers every non-degenerate input triangle exactly once as an oriented multiset.
+ * restart_index is 0 for a single degenerate-connected strip; otherwise it is the primitive restart sentinel.
+ * Returns MESHOPT_STRIP_VALIDATION_OK or a MESHOPT_STRIP_VALIDATION_* error.
+ */
+MESHOPTIMIZER_API int meshopt_validateStripify(const unsigned int* indices, size_t index_count, size_t vertex_count, const unsigned int* strip, size_t strip_count, unsigned int restart_index);
 
 struct meshopt_VertexCacheStatistics
 {
@@ -1150,6 +1280,8 @@ inline size_t meshopt_simplifyPrune(T* destination, const T* indices, size_t ind
 template <typename T>
 inline size_t meshopt_stripify(T* destination, const T* indices, size_t index_count, size_t vertex_count, T restart_index);
 template <typename T>
+inline size_t meshopt_stripifyWithReport(T* destination, const T* indices, size_t index_count, size_t vertex_count, T restart_index, unsigned int restart_mode, meshopt_StripifyReport* report);
+template <typename T>
 inline size_t meshopt_unstripify(T* destination, const T* indices, size_t index_count, T restart_index);
 template <typename T>
 inline meshopt_VertexCacheStatistics meshopt_analyzeVertexCache(const T* indices, size_t index_count, size_t vertex_count, unsigned int cache_size, unsigned int warp_size, unsigned int primgroup_size);
@@ -1588,6 +1720,15 @@ inline size_t meshopt_stripify(T* destination, const T* indices, size_t index_co
 	meshopt_IndexAdapter<T> out(destination, NULL, (index_count / 3) * 5);
 
 	return meshopt_stripify(out.data, in.data, index_count, vertex_count, unsigned(restart_index));
+}
+
+template <typename T>
+inline size_t meshopt_stripifyWithReport(T* destination, const T* indices, size_t index_count, size_t vertex_count, T restart_index, unsigned int restart_mode, meshopt_StripifyReport* report)
+{
+	meshopt_IndexAdapter<T> in(NULL, indices, index_count);
+	meshopt_IndexAdapter<T> out(destination, NULL, (index_count / 3) * 5);
+
+	return meshopt_stripifyWithReport(out.data, in.data, index_count, vertex_count, unsigned(restart_index), restart_mode, report);
 }
 
 template <typename T>

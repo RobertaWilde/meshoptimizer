@@ -793,6 +793,35 @@ size_t strip_size = meshopt_stripify(&strip[0], indices, index_count, vertex_cou
 Typically you should expect triangle strips to have ~50-60% of indices compared to triangle lists (~1.5-1.8 indices per triangle) and have ~5% worse ACMR.
 Note that triangle strips can be stitched with or without restart index support. Using restart indices can result in ~5-10% smaller index buffers, but on some GPUs restart indices may result in decreased performance.
 
+The tracked entry point `meshopt_stripifyWithReport` uses the same connectivity-driven strip construction and returns a `meshopt_StripifyReport` record. The record contains the resulting strips (`segments`), pair-connectivity restart points (`restart_points`), the number and per-window markers of degenerate fill triangles (`degenerate_fill_count` and `fill_triangle_flags`), and a per-source-triangle coverage set (`covered_triangles`). The function validates the generated strip after construction and sets `coverage_valid`; `meshopt_validateStripify` can validate an existing strip independently.
+
+```c++
+size_t triangle_count = index_count / 3;
+std::vector<meshopt_StripSegment> segments(triangle_count);
+std::vector<meshopt_StripRestartPoint> restart_points(triangle_count);
+std::vector<unsigned char> covered(triangle_count);
+std::vector<unsigned char> fill_flags(meshopt_stripifyBound(index_count));
+
+meshopt_StripifyReport report = {};
+report.struct_size = sizeof(report);
+report.segments = segments.data();
+report.segment_capacity = segments.size();
+report.restart_points = restart_points.data();
+report.restart_point_capacity = restart_points.size();
+report.covered_triangles = covered.data();
+report.covered_triangle_capacity = covered.size();
+report.fill_triangle_flags = fill_flags.data();
+report.fill_triangle_capacity = fill_flags.size();
+
+size_t strip_size = meshopt_stripifyWithReport(
+    &strip[0], indices, index_count, vertex_count, ~0u,
+    MESHOPT_STRIP_RESTART_CONNECTIVITY, &report);
+
+assert(report.coverage_valid);
+```
+
+Use `MESHOPT_STRIP_RESTART_NONE` for degenerate-only stitching, `MESHOPT_STRIP_RESTART_INDEX` for explicit restart markers, or `MESHOPT_STRIP_RESTART_CONNECTIVITY` for the native strategy that selects the marker from `restart_index` (zero means degenerate fill). Run `make config=release stripbench-check` to build and run a one-million-triangle grid benchmark; the tool measures the tracked stripification plus coverage validation path and exits with an error if the best run exceeds 800 ms.
+
 To reduce the triangle strip size further, it's recommended to use `meshopt_optimizeVertexCacheStrip` instead of `meshopt_optimizeVertexCache` when optimizing for vertex cache. This trades off some efficiency in vertex transform for smaller index buffers.
 
 ### Geometry shader adjacency

@@ -228,6 +228,12 @@ codecbench-simd.wasm: tools/codecbench.cpp $(LIBRARY_SOURCES)
 codectest: tools/codectest.cpp $(LIBRARY)
 	$(CXX) $^ $(CXXFLAGS) $(LDFLAGS) -o $@
 
+stripbench: tools/stripbench.cpp $(LIBRARY)
+	$(CXX) $^ $(CXXFLAGS) $(LDFLAGS) -o $@
+
+stripbench-check: stripbench
+	./stripbench 1
+
 codecfuzz: tools/codecfuzz.cpp src/vertexcodec.cpp src/indexcodec.cpp src/meshletcodec.cpp
 	$(CXX) $^ -fsanitize=fuzzer,address,undefined -O1 -g -o $@
 
@@ -257,4 +263,4 @@ $(BUILD)/%.c.o: %.c
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean format js
+.PHONY: all clean format js stripbench-check

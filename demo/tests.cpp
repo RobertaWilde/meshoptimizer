@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <vector>
 
 // This file uses assert() to verify algorithm correctness
@@ -3585,6 +3586,270 @@ static void normalsDegenerate()
 			assert(fabsf(normals[i * 3 + k] - expected[i][k]) < 1e-3f);
 }
 
+struct StripReportFixture
+{
+	std::vector<unsigned int> strip;
+	std::vector<meshopt_StripSegment> segments;
+	std::vector<meshopt_StripRestartPoint> restart_points;
+	std::vector<unsigned char> covered_triangles;
+	std::vector<unsigned char> fill_triangle_flags;
+	meshopt_StripifyReport report;
+	size_t strip_count;
+
+	StripReportFixture(size_t triangle_count, size_t index_count)
+	    : strip(meshopt_stripifyBound(index_count))
+	    , segments(triangle_count)
+	    , restart_points(triangle_count)
+	    , covered_triangles(triangle_count, 0)
+	    , fill_triangle_flags(meshopt_stripifyBound(index_count), 0)
+	    , strip_count(0)
+	{
+		memset(&report, 0, sizeof(report));
+		report.struct_size = sizeof(report);
+		report.segments = segments.data();
+		report.segment_capacity = segments.size();
+		report.restart_points = restart_points.data();
+		report.restart_point_capacity = restart_points.size();
+		report.covered_triangles = covered_triangles.data();
+		report.covered_triangle_capacity = covered_triangles.size();
+		report.fill_triangle_flags = fill_triangle_flags.data();
+		report.fill_triangle_capacity = fill_triangle_flags.size();
+	}
+
+	size_t run(const unsigned int* indices, size_t index_count, unsigned int vertex_count, unsigned int restart_index, unsigned int restart_mode)
+	{
+		strip_count = meshopt_stripifyWithReport(strip.data(), indices, index_count, vertex_count, restart_index, restart_mode, &report);
+		return strip_count;
+	}
+};
+
+static unsigned int stripReportRandomState = 0x73009u;
+
+static unsigned int stripReportRandom()
+{
+	unsigned int value = stripReportRandomState;
+	value ^= value << 13;
+	value ^= value >> 17;
+	value ^= value << 5;
+	stripReportRandomState = value;
+	return value;
+}
+
+static void checkStripReportInvariants(const StripReportFixture& fixture, const unsigned int* indices, size_t index_count, unsigned int vertex_count, unsigned int restart_index, unsigned int restart_mode)
+{
+	const meshopt_StripifyReport& report = fixture.report;
+	const size_t triangle_count = index_count / 3;
+
+	assert(report.struct_size == sizeof(meshopt_StripifyReport));
+	assert(report.coverage_valid != 0);
+	assert(report.validation_status == MESHOPT_STRIP_VALIDATION_OK);
+	assert(report.report_complete != 0);
+	assert(report.triangle_count == triangle_count);
+	assert(report.covered_triangle_count == triangle_count);
+
+	for (size_t i = 0; i < triangle_count; ++i)
+		assert(fixture.covered_triangles[i] != 0);
+
+	assert(report.segment_count <= triangle_count);
+	assert(report.restart_point_count + (report.segment_count != 0 ? 1 : 0) == report.segment_count);
+
+	size_t segment_triangle_count = 0;
+	for (size_t i = 0; i < report.segment_count; ++i)
+	{
+		const meshopt_StripSegment& segment = report.segments[i];
+		assert(segment.output_count != 0);
+		assert(segment.triangle_count != 0);
+		assert(segment.output_offset < fixture.strip_count);
+		assert(segment.output_offset + segment.output_count <= fixture.strip_count);
+		segment_triangle_count += segment.triangle_count;
+	}
+	assert(segment_triangle_count == triangle_count);
+
+	const bool uses_index_marker = restart_mode == MESHOPT_STRIP_RESTART_INDEX ||
+	    (restart_mode == MESHOPT_STRIP_RESTART_CONNECTIVITY && restart_index != 0);
+
+	for (size_t i = 0; i < report.restart_point_count; ++i)
+	{
+		const meshopt_StripRestartPoint& point = report.restart_points[i];
+		assert(point.output_offset < fixture.strip_count);
+		assert(point.previous_segment < report.segment_count);
+		assert(point.next_segment < report.segment_count);
+
+		if (uses_index_marker)
+		{
+			assert(point.kind == MESHOPT_STRIP_RESTART_KIND_INDEX);
+			assert(point.restart_index == restart_index);
+			assert(fixture.strip[point.output_offset] == restart_index);
+		}
+		else
+		{
+			assert(point.kind == MESHOPT_STRIP_RESTART_KIND_DEGENERATE);
+			assert(point.restart_index == 0);
+		}
+	}
+
+	size_t marked_fill_triangles = 0;
+	for (unsigned char flag : fixture.fill_triangle_flags)
+		marked_fill_triangles += flag;
+	assert(marked_fill_triangles == report.degenerate_fill_count);
+
+	const unsigned int validator_restart = restart_mode == MESHOPT_STRIP_RESTART_NONE ? 0u : restart_index;
+	assert(meshopt_validateStripify(indices, index_count, vertex_count, fixture.strip.data(), fixture.strip_count, validator_restart) ==
+	    MESHOPT_STRIP_VALIDATION_OK);
+}
+
+static void stripifyReportBoundaries()
+{
+	static const unsigned int single_triangle[] = {0, 1, 2};
+
+	{
+		StripReportFixture fixture(1, sizeof(single_triangle));
+		size_t count = fixture.run(single_triangle, sizeof(single_triangle) / sizeof(single_triangle[0]), 3, 0, MESHOPT_STRIP_RESTART_NONE);
+		checkStripReportInvariants(fixture, single_triangle, sizeof(single_triangle) / sizeof(single_triangle[0]), 3, 0, MESHOPT_STRIP_RESTART_NONE);
+		assert(count == 3);
+		assert(fixture.report.segment_count == 1);
+		assert(fixture.report.restart_point_count == 0);
+		assert(fixture.report.degenerate_fill_count == 0);
+		assert(fixture.report.segments[0].output_offset == 0);
+		assert(fixture.report.segments[0].output_count == 3);
+		assert(fixture.report.segments[0].triangle_count == 1);
+	}
+
+	{
+		StripReportFixture fixture(1, sizeof(single_triangle));
+		size_t count = fixture.run(single_triangle, sizeof(single_triangle) / sizeof(single_triangle[0]), 3, ~0u, MESHOPT_STRIP_RESTART_INDEX);
+		checkStripReportInvariants(fixture, single_triangle, sizeof(single_triangle) / sizeof(single_triangle[0]), 3, ~0u, MESHOPT_STRIP_RESTART_INDEX);
+		assert(count == 3);
+		assert(fixture.report.restart_point_count == 0);
+		assert(fixture.report.degenerate_fill_count == 0);
+	}
+
+	static const unsigned int nonmanifold[] = {0, 1, 2, 0, 2, 3, 0, 2, 4};
+	const size_t nonmanifold_count = sizeof(nonmanifold) / sizeof(nonmanifold[0]);
+
+	{
+		StripReportFixture fixture(3, nonmanifold_count);
+		size_t count = fixture.run(nonmanifold, nonmanifold_count, 5, 0, MESHOPT_STRIP_RESTART_NONE);
+		checkStripReportInvariants(fixture, nonmanifold, nonmanifold_count, 5, 0, MESHOPT_STRIP_RESTART_NONE);
+
+		assert(count == 9);
+		assert(fixture.report.segment_count == 2);
+		assert(fixture.report.restart_point_count == 1);
+		assert(fixture.report.degenerate_fill_count == 4);
+		assert(fixture.report.fill_index_count == 2);
+
+		const meshopt_StripSegment& first = fixture.report.segments[0];
+		const meshopt_StripSegment& second = fixture.report.segments[1];
+		assert(first.output_offset == 0 && first.output_count == 4 && first.triangle_count == 2);
+		assert(second.output_offset == 6 && second.output_count == 3 && second.triangle_count == 1);
+
+		const meshopt_StripRestartPoint& point = fixture.report.restart_points[0];
+		assert(point.output_offset == 4);
+		assert(point.previous_segment == 0 && point.next_segment == 1);
+		assert(point.kind == MESHOPT_STRIP_RESTART_KIND_DEGENERATE);
+		assert(point.previous_pair[0] == 0 && point.previous_pair[1] == 3);
+		assert(point.next_pair[0] == 0 && point.next_pair[1] == 2);
+
+		assert(fixture.fill_triangle_flags[2] != 0);
+		assert(fixture.fill_triangle_flags[3] != 0);
+		assert(fixture.fill_triangle_flags[4] != 0);
+		assert(fixture.fill_triangle_flags[5] != 0);
+	}
+
+	{
+		StripReportFixture fixture(3, nonmanifold_count);
+		size_t count = fixture.run(nonmanifold, nonmanifold_count, 5, ~0u, MESHOPT_STRIP_RESTART_INDEX);
+		checkStripReportInvariants(fixture, nonmanifold, nonmanifold_count, 5, ~0u, MESHOPT_STRIP_RESTART_INDEX);
+
+		assert(count == 8);
+		assert(fixture.report.segment_count == 2);
+		assert(fixture.report.restart_point_count == 1);
+		assert(fixture.report.degenerate_fill_count == 0);
+
+		const meshopt_StripRestartPoint& point = fixture.report.restart_points[0];
+		assert(point.output_offset == 4);
+		assert(point.kind == MESHOPT_STRIP_RESTART_KIND_INDEX);
+		assert(fixture.strip[point.output_offset] == ~0u);
+		assert(fixture.report.segments[1].output_offset == 5);
+	}
+
+	{
+		StripReportFixture fixture(3, nonmanifold_count);
+		fixture.run(nonmanifold, nonmanifold_count, 5, ~0u, MESHOPT_STRIP_RESTART_CONNECTIVITY);
+		checkStripReportInvariants(fixture, nonmanifold, nonmanifold_count, 5, ~0u, MESHOPT_STRIP_RESTART_CONNECTIVITY);
+		assert(fixture.report.segment_count == 2);
+		assert(fixture.report.restart_point_count == 1);
+	}
+
+	static const unsigned int duplicate_triangles[] = {0, 1, 2, 0, 1, 2, 0, 1, 2};
+	const size_t duplicate_count = sizeof(duplicate_triangles) / sizeof(duplicate_triangles[0]);
+
+	{
+		StripReportFixture fixture(3, duplicate_count);
+		fixture.run(duplicate_triangles, duplicate_count, 3, 0, MESHOPT_STRIP_RESTART_NONE);
+		checkStripReportInvariants(fixture, duplicate_triangles, duplicate_count, 3, 0, MESHOPT_STRIP_RESTART_NONE);
+
+		assert(fixture.report.segment_count == 3);
+		assert(fixture.report.restart_point_count == 2);
+		assert(fixture.report.degenerate_fill_count == 8);
+		assert(fixture.report.fill_index_count == 4);
+		for (size_t i = 0; i < 3; ++i)
+			assert(fixture.covered_triangles[i] != 0);
+	}
+}
+
+static void stripifyReportNegativeValidation()
+{
+	static const unsigned int triangle[] = {0, 1, 2};
+	static const unsigned int missing_triangles[] = {0, 1, 2, 3, 4, 5};
+	static const unsigned int extra_draw_strip[] = {0, 1, 2, 1, 2, 0};
+	static const unsigned int out_of_range_strip[] = {0, 1, 9};
+
+	assert(meshopt_validateStripify(triangle, 3, 3, triangle, 3, 0) == MESHOPT_STRIP_VALIDATION_OK);
+	assert(meshopt_validateStripify(missing_triangles, 6, 6, triangle, 3, 0) == MESHOPT_STRIP_VALIDATION_COVERAGE_MISMATCH);
+	assert(meshopt_validateStripify(triangle, 3, 3, extra_draw_strip, 6, 0) == MESHOPT_STRIP_VALIDATION_COVERAGE_MISMATCH);
+	assert(meshopt_validateStripify(triangle, 3, 3, out_of_range_strip, 3, 0) == MESHOPT_STRIP_VALIDATION_INDEX_OUT_OF_RANGE);
+}
+
+static void stripifyReportRandomCoverage()
+{
+	for (size_t iteration = 0; iteration < 250; ++iteration)
+	{
+		const size_t triangle_count = 1 + stripReportRandom() % 80;
+		const unsigned int vertex_count = 1 + stripReportRandom() % 24;
+		std::vector<unsigned int> indices(triangle_count * 3);
+
+		for (size_t i = 0; i < indices.size(); ++i)
+			indices[i] = stripReportRandom() % vertex_count;
+
+		const unsigned int modes[] = {MESHOPT_STRIP_RESTART_NONE, MESHOPT_STRIP_RESTART_INDEX, MESHOPT_STRIP_RESTART_CONNECTIVITY};
+
+		for (unsigned int mode : modes)
+		{
+			const unsigned int restart_index = mode == MESHOPT_STRIP_RESTART_NONE ? 0u : ~0u;
+			StripReportFixture fixture(triangle_count, indices.size());
+			size_t strip_count = fixture.run(indices.data(), indices.size(), vertex_count, restart_index, mode);
+			checkStripReportInvariants(fixture, indices.data(), indices.size(), vertex_count, restart_index, mode);
+
+			std::vector<unsigned int> legacy_strip(meshopt_stripifyBound(indices.size()));
+			size_t legacy_count = meshopt_stripify(legacy_strip.data(), indices.data(), indices.size(), vertex_count, restart_index);
+			assert(legacy_count == strip_count);
+
+			std::vector<unsigned int> decoded(meshopt_unstripifyBound(legacy_count));
+			size_t decoded_count = meshopt_unstripify(decoded.data(), legacy_strip.data(), legacy_count, restart_index);
+			assert(decoded_count % 3 == 0);
+			assert(decoded_count <= indices.size());
+		}
+	}
+}
+
+static void stripifyReport()
+{
+	stripifyReportBoundaries();
+	stripifyReportNegativeValidation();
+	stripifyReportRandomCoverage();
+}
+
 void runTests()
 {
 	decodeIndexV0();
@@ -3600,6 +3865,8 @@ void runTests()
 	decodeIndexMalformedVByte();
 	roundtripIndexTricky();
 	encodeIndexEmpty();
+
+	stripifyReport();
 
 	decodeIndexSequence();
 	decodeIndexSequence16();

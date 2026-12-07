@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid73009",
+  "B": "/home/dev/feedback/uid73009",
+  "sha": "4311ace12f676b9bcbf46c883cd6ec70212e5cd3",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "zeux",
+    "repo": "meshoptimizer",
+    "sha": "4311ace12f676b9bcbf46c883cd6ec70212e5cd3"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "meshoptimizer",
+    "cloneUrl": "https://github.com/RobertaWilde/meshoptimizer.git"
+  },
+  "at": "2026-12-07T22:54:00.519Z"
+}

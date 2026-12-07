@@ -274,6 +274,205 @@ static void encodeIndexEmpty()
 	assert(meshopt_decodeIndexBuffer(static_cast<unsigned int*>(NULL), 0, &buffer[0], buffer.size()) == 0);
 }
 
+static void roundtripIndexBlocks()
+{
+	const size_t index_count = 768;
+	const size_t block_size = 64;
+
+	unsigned int indices[index_count];
+
+	// large absolute indices with local variation and repeated values inside each block;
+	// this exercises both >16-bit references and duplicate/zero-delta entries
+	for (size_t i = 0; i < index_count; ++i)
+		indices[i] = unsigned(i / block_size) * 70000u + unsigned((i % block_size) / 4) * 3;
+
+	std::vector<unsigned char> buffer(meshopt_encodeIndexBufferBlocksBound(index_count, block_size));
+	size_t encoded_size = meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, block_size);
+	assert(encoded_size > 0 && encoded_size <= buffer.size());
+	buffer.resize(encoded_size);
+
+	unsigned int decoded[index_count];
+	assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &buffer[0], buffer.size()) == 0);
+	assert(memcmp(decoded, indices, sizeof(indices)) == 0);
+
+	meshopt_IndexBlock blocks[16];
+	size_t block_count = meshopt_decodeIndexBufferBlocksTable(blocks, 16, &buffer[0], buffer.size());
+	assert(block_count == index_count / block_size);
+
+	for (size_t i = 0; i < block_count; ++i)
+	{
+		assert(blocks[i].block == unsigned(i * block_size));
+		assert(blocks[i].count == unsigned(block_size));
+		assert(blocks[i].base == unsigned(i * 70000u));
+		assert(blocks[i].bits <= 32);
+	}
+}
+
+static void roundtripIndexBlocksDuplicates()
+{
+	const size_t index_count = 512;
+	const unsigned int index = 123456;
+
+	unsigned int indices[index_count];
+	for (size_t i = 0; i < index_count; ++i)
+		indices[i] = index;
+
+	// all values in each block are identical, so blocks use zero bits and still roundtrip exactly
+	std::vector<unsigned char> buffer(meshopt_encodeIndexBufferBlocksBound(index_count, 32));
+	size_t encoded_size = meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, 32);
+	assert(encoded_size > 0);
+	buffer.resize(encoded_size);
+
+	unsigned int decoded[index_count];
+	assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &buffer[0], buffer.size()) == 0);
+	assert(memcmp(decoded, indices, sizeof(indices)) == 0);
+
+	meshopt_IndexBlock blocks[32];
+	size_t block_count = meshopt_decodeIndexBufferBlocksTable(blocks, 32, &buffer[0], buffer.size());
+	assert(block_count == index_count / 32);
+
+	for (size_t i = 0; i < block_count; ++i)
+	{
+		assert(blocks[i].base == index);
+		assert(blocks[i].bits == 0);
+	}
+}
+
+static void encodeIndexBlocksInvalid()
+{
+	unsigned int indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+	const size_t index_count = sizeof(indices) / sizeof(indices[0]);
+
+	std::vector<unsigned char> buffer(meshopt_encodeIndexBufferBlocksBound(index_count, 8));
+	assert(buffer.size() >= meshopt_encodeIndexBufferBlockBound(index_count));
+
+	// block size 0 is invalid and must not produce a stream
+	assert(meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, 0) == 0);
+
+	// a single block cannot exceed the maximum block count
+	assert(meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, MESHOPT_INDEX_BLOCK_MAX + 1) == 0);
+
+	// the default-size alias uses 256 indices per block
+	size_t encoded_size = meshopt_encodeIndexBufferBlock(&buffer[0], buffer.size(), indices, index_count);
+	assert(encoded_size > 0);
+}
+
+static void decodeIndexBlocksInvalid()
+{
+	unsigned int indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+	const size_t index_count = sizeof(indices) / sizeof(indices[0]);
+
+	std::vector<unsigned char> buffer(meshopt_encodeIndexBufferBlocksBound(index_count, 8));
+	size_t encoded_size = meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, 8);
+	assert(encoded_size > 0);
+	buffer.resize(encoded_size);
+
+	unsigned int decoded[index_count];
+
+	// block size 0 in the header is rejected during table validation
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[2] = 0;
+		broken[3] = 0;
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// a table entry with more indices than the maximum block size is rejected
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[2] = (unsigned char)(MESHOPT_INDEX_BLOCK_MAX & 0xff);
+		broken[3] = (unsigned char)(MESHOPT_INDEX_BLOCK_MAX >> 8);
+		broken[16 + 12] = 0;
+		broken[16 + 13] = 0;
+		broken[16 + 14] = 1; // count = 65536
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// base + representable range overflowing 32 bits is rejected
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[16 + 4] = 0xff;
+		broken[16 + 5] = 0xff;
+		broken[16 + 6] = 0xff;
+		broken[16 + 7] = 0xff;
+		broken[16 + 8] = 2; // bits = 2, so base must be <= UINT_MAX - 3
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// an empty block is invalid
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[16 + 12] = 0;
+		broken[16 + 13] = 0;
+		broken[16 + 14] = 0;
+		broken[16 + 15] = 0;
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// non-contiguous block offsets are rejected
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[16 + 0] = 1;
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// bit width above 32 is rejected
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken[16 + 8] = 33;
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// extra bytes after the encoded stream are rejected
+	{
+		std::vector<unsigned char> broken(buffer);
+		broken.push_back(0);
+		assert(meshopt_decodeIndexBufferBlocks(decoded, index_count, &broken[0], broken.size()) < 0);
+	}
+
+	// the requested index count must match the table
+	assert(meshopt_decodeIndexBufferBlocks(decoded, index_count + 1, &buffer[0], buffer.size()) < 0);
+
+	// 16-bit destination cannot represent indices above 64k
+	unsigned int large[] = {0, 1, 70000, 70001, 70002, 70003, 70004, 70005};
+	std::vector<unsigned char> largebuffer(meshopt_encodeIndexBufferBlocksBound(index_count, 8));
+	size_t largeencoded = meshopt_encodeIndexBufferBlocks(&largebuffer[0], largebuffer.size(), large, index_count, 8);
+	assert(largeencoded > 0);
+	largebuffer.resize(largeencoded);
+
+	unsigned short decoded16[index_count];
+	assert(meshopt_decodeIndexBufferBlocks(decoded16, index_count, 2, &largebuffer[0], largebuffer.size()) < 0);
+}
+
+static void decodeIndexBlocksMemorySafe()
+{
+	const size_t index_count = 128;
+	const size_t block_size = 16;
+
+	unsigned int indices[index_count];
+	for (size_t i = 0; i < index_count; ++i)
+		indices[i] = unsigned(i) * 1000;
+
+	std::vector<unsigned char> buffer(meshopt_encodeIndexBufferBlocksBound(index_count, block_size));
+	size_t encoded_size = meshopt_encodeIndexBufferBlocks(&buffer[0], buffer.size(), indices, index_count, block_size);
+	assert(encoded_size > 0);
+	buffer.resize(encoded_size);
+
+	unsigned int decoded[index_count];
+
+	// check that decode is memory-safe; note that we reallocate the buffer for each try to make sure ASAN can verify buffer access
+	for (size_t i = 0; i <= buffer.size(); ++i)
+	{
+		std::vector<unsigned char> shortbuffer(buffer.begin(), buffer.begin() + i);
+		int result = meshopt_decodeIndexBufferBlocks(decoded, index_count, i == 0 ? NULL : &shortbuffer[0], i);
+
+		if (i == buffer.size())
+			assert(result == 0);
+		else
+			assert(result < 0);
+	}
+}
+
 static void decodeIndexSequence()
 {
 	const size_t index_count = sizeof(kIndexSequence) / sizeof(kIndexSequence[0]);

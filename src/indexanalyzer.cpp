@@ -7,12 +7,14 @@
 meshopt_VertexCacheStatistics meshopt_analyzeVertexCache(const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size, unsigned int warp_size, unsigned int primgroup_size)
 {
 	assert(index_count % 3 == 0);
-	assert(cache_size >= 3);
 	assert(warp_size == 0 || warp_size >= 3);
 
 	meshopt_Allocator allocator;
 
 	meshopt_VertexCacheStatistics result = {};
+
+	if (index_count == 0 || vertex_count == 0)
+		return result;
 
 	unsigned int warp_offset = 0;
 	unsigned int primgroup_offset = 0;
@@ -54,6 +56,10 @@ meshopt_VertexCacheStatistics meshopt_analyzeVertexCache(const unsigned int* ind
 				result.vertices_transformed++;
 				warp_offset++;
 			}
+			else
+			{
+				result.cache_hits++;
+			}
 		}
 
 		primgroup_offset++;
@@ -68,6 +74,8 @@ meshopt_VertexCacheStatistics meshopt_analyzeVertexCache(const unsigned int* ind
 
 	result.acmr = index_count == 0 ? 0 : float(result.vertices_transformed) / float(index_count / 3);
 	result.atvr = unique_vertex_count == 0 ? 0 : float(result.vertices_transformed) / float(unique_vertex_count);
+	result.cache_misses = result.vertices_transformed;
+	result.hit_rate = index_count == 0 ? 0 : float(result.cache_hits) / float(index_count);
 
 	return result;
 }

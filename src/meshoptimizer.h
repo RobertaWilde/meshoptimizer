@@ -643,14 +643,37 @@ struct meshopt_VertexCacheStatistics
 	unsigned int warps_executed;
 	float acmr; /* transformed vertices / triangle count; best case 0.5, worst case 3.0, optimum depends on topology */
 	float atvr; /* transformed vertices / vertex count; best case 1.0, worst case 6.0, optimum is 1.0 (each vertex is transformed once) */
+	unsigned int cache_hits;
+	unsigned int cache_misses;
+	float hit_rate; /* cache hits / vertex references; best case 1.0, worst case 0.0 */
+};
+
+struct meshopt_VertexCacheRecord
+{
+	unsigned int triangle; /* source triangle index */
+	unsigned int order; /* position of this triangle in the reordered index buffer */
+	unsigned int cache_size; /* simulated FIFO cache size */
+	unsigned int hits; /* cache hits while processing this triangle after reordering */
 };
 
 /**
  * Vertex transform cache analyzer
  * Returns cache hit statistics using a simplified FIFO model
  * Results may not match actual GPU performance
+ * cache_size can be 0 to model a disabled vertex cache
  */
 MESHOPTIMIZER_API struct meshopt_VertexCacheStatistics meshopt_analyzeVertexCache(const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size, unsigned int warp_size, unsigned int primgroup_size);
+
+/**
+ * Vertex transform cache optimizer for FIFO caches with post-reorder evaluation
+ * Reorders indices like meshopt_optimizeVertexCacheFifo, then evaluates the reordered sequence with a simulated FIFO cache.
+ * Returns cache hit statistics for the reordered index buffer.
+ *
+ * destination must contain enough space for the resulting index buffer (index_count elements)
+ * records can be NULL; otherwise it must contain enough space for index_count/3 elements and receives one record per output triangle
+ * cache_size can be 0, in which case no vertex cache hits are possible
+ */
+MESHOPTIMIZER_API struct meshopt_VertexCacheStatistics meshopt_optimizeVertexCacheFifoWithStats(unsigned int* destination, struct meshopt_VertexCacheRecord* records, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size);
 
 struct meshopt_VertexFetchStatistics
 {
@@ -1119,6 +1142,8 @@ inline void meshopt_optimizeVertexCacheStrip(T* destination, const T* indices, s
 template <typename T>
 inline void meshopt_optimizeVertexCacheFifo(T* destination, const T* indices, size_t index_count, size_t vertex_count, unsigned int cache_size);
 template <typename T>
+inline meshopt_VertexCacheStatistics meshopt_optimizeVertexCacheFifoWithStats(T* destination, meshopt_VertexCacheRecord* records, const T* indices, size_t index_count, size_t vertex_count, unsigned int cache_size);
+template <typename T>
 inline void meshopt_optimizeOverdraw(T* destination, const T* indices, size_t index_count, const float* vertex_positions, size_t vertex_count, size_t vertex_positions_stride, float threshold);
 template <typename T>
 inline size_t meshopt_optimizeVertexFetchRemap(unsigned int* destination, const T* indices, size_t index_count, size_t vertex_count);
@@ -1453,6 +1478,15 @@ inline void meshopt_optimizeVertexCacheFifo(T* destination, const T* indices, si
 	meshopt_IndexAdapter<T> out(destination, NULL, index_count);
 
 	meshopt_optimizeVertexCacheFifo(out.data, in.data, index_count, vertex_count, cache_size);
+}
+
+template <typename T>
+inline meshopt_VertexCacheStatistics meshopt_optimizeVertexCacheFifoWithStats(T* destination, meshopt_VertexCacheRecord* records, const T* indices, size_t index_count, size_t vertex_count, unsigned int cache_size)
+{
+	meshopt_IndexAdapter<T> in(NULL, indices, index_count);
+	meshopt_IndexAdapter<T> out(destination, NULL, index_count);
+
+	return meshopt_optimizeVertexCacheFifoWithStats(out.data, records, in.data, index_count, vertex_count, cache_size);
 }
 
 template <typename T>

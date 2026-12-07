@@ -210,6 +210,9 @@ $(DEMO): $(DEMO_OBJECTS) $(LIBRARY)
 vcachetuner: tools/vcachetuner.cpp $(LIBRARY)
 	$(CXX) $^ -fopenmp $(CXXFLAGS) $(LDFLAGS) -o $@
 
+vcachebench: tools/vcachebench.cpp $(LIBRARY)
+	$(CXX) $^ $(CXXFLAGS) $(LDFLAGS) -o $@
+
 codecbench: tools/codecbench.cpp $(LIBRARY)
 	$(CXX) $^ $(CXXFLAGS) $(LDFLAGS) -o $@
 

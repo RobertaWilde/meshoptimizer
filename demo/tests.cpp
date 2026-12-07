@@ -1787,7 +1787,10 @@ static void customAllocatorCache()
 static void emptyMesh()
 {
 	meshopt_optimizeVertexCache(NULL, NULL, 0, 0);
+	meshopt_optimizeVertexCacheFifo(NULL, NULL, 0, 0, 0);
 	meshopt_optimizeVertexCacheFifo(NULL, NULL, 0, 0, 16);
+	meshopt_VertexCacheStatistics stats = meshopt_optimizeVertexCacheFifoWithStats(NULL, NULL, NULL, 0, 0, 0);
+	assert(stats.cache_hits == 0 && stats.cache_misses == 0 && stats.hit_rate == 0.f);
 	meshopt_optimizeOverdraw(NULL, NULL, 0, NULL, 0, 12, 1.f);
 }
 
@@ -2839,6 +2842,146 @@ static void provoking()
 	assert(memcmp(pre, expectedre, sizeof(expectedre)) == 0);
 }
 
+static void checkVertexCacheStats(const meshopt_VertexCacheStatistics& stats, size_t index_count)
+{
+	assert(stats.cache_hits + stats.cache_misses == index_count);
+	assert(stats.cache_misses == stats.vertices_transformed);
+	assert(stats.acmr == (index_count == 0 ? 0.f : float(stats.cache_misses) / float(index_count / 3)));
+	assert(stats.hit_rate == (index_count == 0 ? 0.f : float(stats.cache_hits) / float(index_count)));
+}
+
+static void vertexCache()
+{
+	// zero-sized cache must be valid and cannot produce hits
+	unsigned int ib0[] = {0, 1, 2, 2, 3, 0, 1, 3, 2};
+	unsigned int out0[9];
+	meshopt_VertexCacheRecord records0[3] = {};
+	meshopt_VertexCacheStatistics stats0 = meshopt_optimizeVertexCacheFifoWithStats(out0, records0, ib0, 9, 4, 0);
+
+	checkVertexCacheStats(stats0, 9);
+	assert(stats0.cache_hits == 0 && stats0.cache_misses == 9 && stats0.hit_rate == 0.f);
+
+	bool seen0[3] = {};
+	for (size_t i = 0; i < 3; ++i)
+	{
+		assert(records0[i].order == i);
+		assert(records0[i].cache_size == 0);
+		assert(records0[i].hits == 0);
+		assert(records0[i].triangle < 3);
+		seen0[records0[i].triangle] = true;
+	}
+	assert(seen0[0] && seen0[1] && seen0[2]);
+
+	// single triangle
+	unsigned int ib1[] = {0, 1, 2};
+	unsigned int out1[3];
+	meshopt_VertexCacheRecord records1[1] = {};
+	meshopt_VertexCacheStatistics stats1 = meshopt_optimizeVertexCacheFifoWithStats(out1, records1, ib1, 3, 3, 16);
+
+	checkVertexCacheStats(stats1, 3);
+	assert(stats1.cache_hits == 0 && stats1.cache_misses == 3);
+	assert(records1[0].triangle == 0 && records1[0].order == 0 && records1[0].cache_size == 16 && records1[0].hits == 0);
+
+	// fully degenerate triangle: all corners refer to the same vertex
+	unsigned int ib2[] = {0, 0, 0};
+	unsigned int out2[3];
+	meshopt_VertexCacheRecord records2[1] = {};
+	meshopt_VertexCacheStatistics stats2 = meshopt_optimizeVertexCacheFifoWithStats(out2, records2, ib2, 3, 1, 16);
+
+	checkVertexCacheStats(stats2, 3);
+	assert(stats2.cache_hits == 2 && stats2.cache_misses == 1 && records2[0].hits == 2);
+
+	// template wrapper with 16-bit indices
+	unsigned short ib16[] = {0, 1, 2, 2, 1, 3};
+	unsigned short out16[6];
+	meshopt_VertexCacheRecord records16[2] = {};
+	meshopt_VertexCacheStatistics stats16 = meshopt_optimizeVertexCacheFifoWithStats(out16, records16, ib16, 6, 4, 16);
+	checkVertexCacheStats(stats16, 6);
+	assert(records16[0].triangle < 2 && records16[1].triangle < 2 && records16[0].order == 0 && records16[1].order == 1);
+
+	// repeated vertices within and across degenerate triangles
+	unsigned int ib3[] = {0, 0, 1, 1, 1, 2, 2, 2, 0};
+	unsigned int out3[9];
+	meshopt_VertexCacheRecord records3[3] = {};
+	meshopt_VertexCacheStatistics stats3 = meshopt_optimizeVertexCacheFifoWithStats(out3, records3, ib3, 9, 3, 16);
+
+	checkVertexCacheStats(stats3, 9);
+
+	unsigned int record_hits3 = 0;
+	bool seen3[3] = {};
+	for (size_t i = 0; i < 3; ++i)
+	{
+		assert(records3[i].order == i && records3[i].cache_size == 16 && records3[i].hits <= 3);
+		assert(records3[i].triangle < 3);
+		seen3[records3[i].triangle] = true;
+		record_hits3 += records3[i].hits;
+	}
+	assert(seen3[0] && seen3[1] && seen3[2]);
+	assert(record_hits3 == stats3.cache_hits);
+
+	// shuffle a regular grid to remove input locality, then verify that FIFO reordering improves cache hits
+	const unsigned int grid_size = 32;
+	const size_t vertex_count = (grid_size + 1) * (grid_size + 1);
+	const size_t triangle_count = grid_size * grid_size * 2;
+
+	std::vector<unsigned int> indices(triangle_count * 3);
+	std::vector<unsigned int> shuffled(triangle_count * 3);
+
+	for (unsigned int y = 0; y < grid_size; ++y)
+		for (unsigned int x = 0; x < grid_size; ++x)
+		{
+			size_t triangle = (y * grid_size + x) * 2;
+
+			indices[triangle * 3 + 0] = y * (grid_size + 1) + x;
+			indices[triangle * 3 + 1] = y * (grid_size + 1) + x + 1;
+			indices[triangle * 3 + 2] = (y + 1) * (grid_size + 1) + x;
+
+			indices[triangle * 3 + 3] = (y + 1) * (grid_size + 1) + x;
+			indices[triangle * 3 + 4] = y * (grid_size + 1) + x + 1;
+			indices[triangle * 3 + 5] = (y + 1) * (grid_size + 1) + x + 1;
+		}
+
+	for (size_t i = 0; i < triangle_count; ++i)
+	{
+		size_t source = (i * 7919) % triangle_count;
+		memcpy(&shuffled[i * 3], &indices[source * 3], 3 * sizeof(unsigned int));
+	}
+
+	meshopt_VertexCacheStatistics before = meshopt_analyzeVertexCache(&shuffled[0], shuffled.size(), vertex_count, 16, 0, 0);
+	checkVertexCacheStats(before, shuffled.size());
+
+	std::vector<unsigned int> optimized(shuffled.size());
+	std::vector<meshopt_VertexCacheRecord> records(triangle_count);
+	meshopt_VertexCacheStatistics after = meshopt_optimizeVertexCacheFifoWithStats(&optimized[0], &records[0], &shuffled[0], shuffled.size(), vertex_count, 16);
+
+	checkVertexCacheStats(after, optimized.size());
+	assert(after.cache_hits > before.cache_hits);
+	assert(after.hit_rate > before.hit_rate);
+
+	unsigned int record_hits = 0;
+	std::vector<unsigned char> seen(triangle_count);
+
+	for (size_t i = 0; i < triangle_count; ++i)
+	{
+		assert(records[i].triangle < triangle_count);
+		assert(records[i].order == i);
+		assert(records[i].cache_size == 16);
+		assert(records[i].hits <= 3);
+
+		seen[records[i].triangle] = 1;
+		record_hits += records[i].hits;
+	}
+
+	for (size_t i = 0; i < triangle_count; ++i)
+		assert(seen[i]);
+
+	assert(record_hits == after.cache_hits);
+
+	meshopt_VertexCacheStatistics analyzed = meshopt_analyzeVertexCache(&optimized[0], optimized.size(), vertex_count, 16, 0, 0);
+	checkVertexCacheStats(analyzed, optimized.size());
+	assert(analyzed.cache_hits == after.cache_hits && analyzed.cache_misses == after.cache_misses);
+}
+
 static void quantizeFloat()
 {
 	volatile float zero = 0.f; // avoids div-by-zero warnings
@@ -3677,6 +3820,7 @@ void runTests()
 	customAllocatorCache();
 
 	emptyMesh();
+	vertexCache();
 
 	simplify();
 	simplifyStuck();

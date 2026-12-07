@@ -352,12 +352,11 @@ void meshopt_optimizeVertexCacheStrip(unsigned int* destination, const unsigned 
 	meshopt_optimizeVertexCacheTable(destination, indices, index_count, vertex_count, &meshopt::kVertexScoreTableStrip);
 }
 
-void meshopt_optimizeVertexCacheFifo(unsigned int* destination, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size)
+static void optimizeVertexCacheFifoCore(unsigned int* destination, meshopt_VertexCacheRecord* records, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size)
 {
 	using namespace meshopt;
 
 	assert(index_count % 3 == 0);
-	assert(cache_size >= 3);
 
 	meshopt_Allocator allocator;
 
@@ -418,6 +417,14 @@ void meshopt_optimizeVertexCacheFifo(unsigned int* destination, const unsigned i
 			{
 				unsigned int a = indices[triangle * 3 + 0], b = indices[triangle * 3 + 1], c = indices[triangle * 3 + 2];
 
+				if (records)
+				{
+					records[output_triangle].triangle = triangle;
+					records[output_triangle].order = output_triangle;
+					records[output_triangle].cache_size = cache_size;
+					records[output_triangle].hits = 0;
+				}
+
 				// output indices
 				destination[output_triangle * 3 + 0] = a;
 				destination[output_triangle * 3 + 1] = b;
@@ -464,4 +471,50 @@ void meshopt_optimizeVertexCacheFifo(unsigned int* destination, const unsigned i
 	}
 
 	assert(output_triangle == face_count);
+}
+
+static void evaluateVertexCacheRecords(const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size, meshopt_VertexCacheRecord* records)
+{
+	using namespace meshopt;
+
+	meshopt_Allocator allocator;
+
+	unsigned int* cache_timestamps = allocator.allocate<unsigned int>(vertex_count);
+	memset(cache_timestamps, 0, vertex_count * sizeof(unsigned int));
+
+	unsigned int timestamp = cache_size + 1;
+
+	for (size_t i = 0; i < index_count; i += 3)
+	{
+		unsigned int triangle_hits = 0;
+
+		for (size_t j = 0; j < 3; ++j)
+		{
+			unsigned int index = indices[i + j];
+
+			if (timestamp - cache_timestamps[index] > cache_size)
+				cache_timestamps[index] = timestamp++;
+			else
+				triangle_hits++;
+		}
+
+		records[i / 3].hits = triangle_hits;
+	}
+}
+
+void meshopt_optimizeVertexCacheFifo(unsigned int* destination, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size)
+{
+	optimizeVertexCacheFifoCore(destination, NULL, indices, index_count, vertex_count, cache_size);
+}
+
+meshopt_VertexCacheStatistics meshopt_optimizeVertexCacheFifoWithStats(unsigned int* destination, meshopt_VertexCacheRecord* records, const unsigned int* indices, size_t index_count, size_t vertex_count, unsigned int cache_size)
+{
+	optimizeVertexCacheFifoCore(destination, records, indices, index_count, vertex_count, cache_size);
+
+	meshopt_VertexCacheStatistics result = meshopt_analyzeVertexCache(destination, index_count, vertex_count, cache_size, 0, 0);
+
+	if (records && index_count != 0 && vertex_count != 0)
+		evaluateVertexCacheRecords(destination, index_count, vertex_count, cache_size, records);
+
+	return result;
 }
